@@ -11,6 +11,7 @@ export type UiLanguage = 'en' | 'zh'
 type Dictionary = {
   exact: Map<string, string>
   patterns: [RegExp, string][]
+  contextual: Map<string, [selector: string, target: string][]>
 }
 
 type Original = { orig: string; cur: string }
@@ -47,8 +48,14 @@ const translatedElements = new Set<WeakRef<Element>>()
 
 async function loadDictionary(): Promise<Dictionary> {
   if (dictionary) return dictionary
-  dictionaryLoading ??= import('@/i18n/enDictionary').then(({ enExact, enPatterns }) => {
+  dictionaryLoading ??= import('@/i18n/enDictionary').then(({ enExact, enPatterns, enContextual }) => {
     const exact = new Map(Object.entries(enExact))
+    const contextual = new Map<string, [string, string][]>()
+    for (const [selector, source, target] of enContextual) {
+      const rules = contextual.get(source) ?? []
+      rules.push([selector, target])
+      contextual.set(source, rules)
+    }
     const patterns: [RegExp, string][] = []
     for (const [source, replacement] of enPatterns) {
       try {
@@ -57,7 +64,7 @@ async function loadDictionary(): Promise<Dictionary> {
         // Skip patterns the browser cannot compile.
       }
     }
-    dictionary = { exact, patterns }
+    dictionary = { exact, patterns, contextual }
     return dictionary
   })
   return dictionaryLoading
@@ -96,6 +103,18 @@ function translateString(value: string, dict: Dictionary): string {
   return translated
 }
 
+// Words like 关闭 mean "Close" on a button but "Off" in a status; check where they render before the cached lookup.
+function translateInContext(value: string, element: Element | null, dict: Dictionary): string {
+  const core = value.trim()
+  const rules = element ? dict.contextual.get(core) : undefined
+  if (rules) {
+    for (const [selector, target] of rules) {
+      if (element?.closest(selector)) return value.replace(core, target)
+    }
+  }
+  return translateString(value, dict)
+}
+
 function isSkipped(node: Node): boolean {
   const element = node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement
   if (!element) return true
@@ -108,7 +127,7 @@ function translateTextNode(node: Node, dict: Dictionary): void {
   const known = textOriginals.get(node)
   if (known && known.cur === value) return
   if (isSkipped(node)) return
-  const translated = translateString(value, dict)
+  const translated = translateInContext(value, node.parentElement, dict)
   if (translated === value) {
     textOriginals.delete(node)
     return
@@ -130,7 +149,7 @@ function translateAttributes(element: Element, dict: Dictionary): void {
     if (!value) continue
     const known = attributeOriginals.get(element)?.get(name)
     if (known && known.cur === value) continue
-    const translated = translateString(value, dict)
+    const translated = translateInContext(value, element, dict)
     if (translated === value) {
       attributeOriginals.get(element)?.delete(name)
       continue

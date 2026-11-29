@@ -511,6 +511,16 @@ def create_router(app_version: str) -> APIRouter:
             (node.id, await run_in_threadpool(test_proxy, node.url))
             for node in nodes
         ]
+        nodes_by_id = {node.id: node for node in nodes}
+        for node_id, result in results:
+            proxy_settings.record_proxy_node_test(
+                group_id,
+                node_id,
+                nodes_by_id[node_id].url,
+                ok=bool(result.get("ok")),
+                latency_ms=result.get("latency_ms"),
+                error=result.get("error"),
+            )
         return proxy_management_service.group_test_response(results)
 
     @router.get("/api/proxy/runtime")

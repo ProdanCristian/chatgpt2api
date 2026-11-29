@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 import json
 import random
 import re
 import threading
 import time
-from typing import Callable, Mapping
+from typing import Any, Callable, Mapping
 from urllib import request as urllib_request
 from urllib.parse import quote, urlparse
 
+from curl_cffi import CurlECode, CurlInfo
 from curl_cffi.requests import Session
 
 from services.config import config
@@ -19,6 +21,7 @@ from services.storage.configuration_repository import (
     ProxyConfigurationRepository,
     proxy_configuration_repository,
 )
+from utils.log import logger
 
 
 FlareSolverrRequestMethod = Callable[[str, bytes, dict[str, str], float], bytes]
@@ -30,6 +33,39 @@ PROXY_NODE_IMAGE_CONCURRENCY_FIELDS = (
     "image_concurrency",
     "max_image_concurrency",
 )
+# A proxy group node that fails this many requests in a row is skipped by
+# group selection for a cooldown that doubles on every failed retry.
+PROXY_NODE_FAILURE_THRESHOLD = 3
+PROXY_NODE_COOLDOWN_SECONDS = 300
+PROXY_NODE_MAX_COOLDOWN_SECONDS = 3600
+# A node still failing this long after its first failure is deleted from its
+# group, but only while another node of the same group is working (so a local
+# network or ChatGPT outage never deletes proxies) and never the last node.
+PROXY_NODE_DELETE_AFTER_SECONDS = 1800
+# Curl errors that always mean the proxy itself (or its tunnel) failed.
+_PROXY_ALWAYS_FAILED_CURL_CODES = frozenset({
+    CurlECode.COULDNT_RESOLVE_PROXY,
+    CurlECode.COULDNT_CONNECT,
+    CurlECode.SSL_CONNECT_ERROR,
+    CurlECode.PROXY,
+})
+# Curl errors that mean the proxy failed only when they happen before the
+# request was sent (no PRETRANSFER time), i.e. while connecting through it.
+_PROXY_CONNECT_PHASE_CURL_CODES = frozenset({
+    CurlECode.OPERATION_TIMEDOUT,
+    CurlECode.GOT_NOTHING,
+    CurlECode.SEND_ERROR,
+    CurlECode.RECV_ERROR,
+})
+_PROXY_CONNECT_FAILURE_MARKERS = (
+    "connect tunnel failed",
+    "proxy connect aborted",
+    "connection timed out",
+    "failed to connect",
+    "resolving timed out",
+)
+_PROXY_TRACKING_CURL_INFOS = (CurlInfo.APPCONNECT_TIME, CurlInfo.PRETRANSFER_TIME)
+PROXY_NODE_FAILURE_ATTR = "proxy_node_failure"
 
 
 class ProxyReferenceUnavailableError(RuntimeError):
@@ -165,6 +201,62 @@ class ResolvedProxyReference:
     image_egress_wait_ms: int = 0
 
 
+@dataclass
+class _ProxyNodeHealth:
+    """Runtime-only health of one proxy group node (reset on restart or URL change)."""
+
+    url: str
+    consecutive_failures: int = 0
+    cooldown_seconds: float = 0.0
+    cooldown_until: float = 0.0
+    last_error: str = ""
+    last_failure_at: float = 0.0
+    last_success_at: float = 0.0
+    latency_ms: int | None = None
+    failing_since: float = 0.0
+    removing: bool = False
+
+
+class ProxyEgressSession(Session):
+    """curl_cffi session that reports proxy group node health to the selection store.
+
+    A response of any HTTP status proves the node works, except a Cloudflare
+    challenge, which means the node's IP is blocked. A transport error counts
+    against the node only when it happened while connecting through the proxy.
+    """
+
+    def __init__(self, store: "ProxySettingsStore", profile: "ProxyRuntimeProfile", **kwargs: Any) -> None:
+        curl_infos = list(kwargs.pop("curl_infos", None) or [])
+        for info in _PROXY_TRACKING_CURL_INFOS:
+            if info not in curl_infos:
+                curl_infos.append(info)
+        super().__init__(curl_infos=curl_infos, **kwargs)
+        self._egress_store = store
+        self._egress_profile = profile
+
+    def request(self, *args: Any, **kwargs: Any):
+        try:
+            response = super().request(*args, **kwargs)
+        except Exception as exc:
+            reason = proxy_egress_failure_reason(exc)
+            if reason:
+                try:
+                    setattr(exc, PROXY_NODE_FAILURE_ATTR, reason)
+                except (AttributeError, TypeError):
+                    pass
+                self._egress_store.record_proxy_failure(self._egress_profile, reason)
+            raise
+        reason = proxy_challenge_reason(response)
+        if reason:
+            self._egress_store.record_proxy_failure(self._egress_profile, reason)
+        else:
+            self._egress_store.record_proxy_success(
+                self._egress_profile,
+                latency_ms=_connect_latency_ms(response),
+            )
+        return response
+
+
 class FlareSolverrClearanceProvider:
     def __init__(self, flaresolverr_url: str, request_method: FlareSolverrRequestMethod | None = None) -> None:
         self.flaresolverr_url = str(flaresolverr_url or "").strip().rstrip("/")
@@ -239,6 +331,8 @@ class ProxySettingsStore:
         self._provider_cache: dict[str, FlareSolverrClearanceProvider] = {}
         self._flight_locks: dict[tuple[str, str], threading.Lock] = {}
         self._egress_inflight: dict[str, int] = {}
+        self._node_health: dict[tuple[str, str], _ProxyNodeHealth] = {}
+        self._node_remover: Callable[[str, str, str], bool] | None = None
         self._lock = threading.RLock()
         self._egress_condition = threading.Condition(self._lock)
 
@@ -443,6 +537,228 @@ class ProxySettingsStore:
         if profile.skip_ssl_verify:
             session_kwargs["verify"] = False
         return session_kwargs
+
+    def create_session(self, profile: ProxyRuntimeProfile, **session_kwargs) -> Session:
+        """Build a curl session for ``profile``; proxy group nodes report their health."""
+        kwargs = self.build_session_kwargs_from_profile(profile, **session_kwargs)
+        if profile.proxy_url and profile.proxy_group_id and profile.proxy_node_id:
+            return ProxyEgressSession(self, profile, **kwargs)
+        return Session(**kwargs)
+
+    def record_proxy_success(self, profile: ProxyRuntimeProfile, *, latency_ms: int | None = None) -> None:
+        identity = _profile_node_identity(profile)
+        if identity is not None:
+            self._record_node_success(*identity, latency_ms=latency_ms)
+
+    def record_proxy_failure(self, profile: ProxyRuntimeProfile, reason: str) -> None:
+        identity = _profile_node_identity(profile)
+        if identity is not None:
+            self._record_node_failure(*identity, reason=reason)
+
+    def record_proxy_node_test(
+        self,
+        group_id: object,
+        node_id: object,
+        url: object,
+        *,
+        ok: bool,
+        latency_ms: int | None = None,
+        error: object = None,
+    ) -> None:
+        """Apply an admin node test: a pass returns the node to rotation, a fail takes it out now."""
+        group = _clean(group_id)
+        node = _clean(node_id)
+        normalized_url = normalize_proxy_url(_clean(url))
+        if not group or not node or not normalized_url:
+            return
+        if ok:
+            self._record_node_success(group, node, normalized_url, latency_ms=latency_ms)
+        else:
+            reason = _short_proxy_error(_clean(error) or "proxy test failed")
+            self._record_node_failure(group, node, normalized_url, reason=f"test failed: {reason}", immediate=True)
+
+    def bind_node_remover(self, remover: Callable[[str, str, str], bool]) -> None:
+        """Bind the configuration owner that deletes a dead node: (group_id, node_id, url) -> deleted."""
+        self._node_remover = remover
+
+    def proxy_node_health(self, group_id: object, node_id: object, url: object) -> dict[str, object] | None:
+        """Return the runtime health projection of a group node, or None when nothing is known."""
+        now = time.time()
+        with self._lock:
+            health = self._node_health.get((_clean(group_id), _clean(node_id)))
+            if health is None or health.url != normalize_proxy_url(_clean(url)):
+                return None
+            health = replace(health)
+        failures = health.consecutive_failures
+        if health.cooldown_until > now:
+            minutes = max(1, int((health.cooldown_until - now + 59) // 60))
+            return {
+                "state": "unhealthy",
+                "checked_at": _iso_timestamp(health.last_failure_at),
+                "latency_ms": None,
+                "error": (
+                    f"Skipped for {minutes} more min after {failures} failed requests in a row "
+                    f"(deleted if still failing {PROXY_NODE_DELETE_AFTER_SECONDS // 60} min after the first): "
+                    f"{health.last_error}"
+                ),
+            }
+        if failures > 0:
+            prefix = (
+                f"Back in rotation for a retry after {failures} failed requests"
+                if failures >= PROXY_NODE_FAILURE_THRESHOLD
+                else f"{failures} failed request{'s' if failures > 1 else ''} in a row"
+            )
+            return {
+                "state": "unhealthy",
+                "checked_at": _iso_timestamp(health.last_failure_at),
+                "latency_ms": None,
+                "error": f"{prefix}: {health.last_error}",
+            }
+        if health.last_success_at:
+            return {
+                "state": "healthy",
+                "checked_at": _iso_timestamp(health.last_success_at),
+                "latency_ms": health.latency_ms,
+                "error": None,
+            }
+        return None
+
+    def _node_health_entry(self, key: tuple[str, str], url: str) -> _ProxyNodeHealth:
+        health = self._node_health.get(key)
+        if health is None or health.url != url:
+            health = _ProxyNodeHealth(url=url)
+            self._node_health[key] = health
+        return health
+
+    def _record_node_success(
+        self,
+        group_id: str,
+        node_id: str,
+        url: str,
+        *,
+        latency_ms: int | None = None,
+    ) -> None:
+        with self._lock:
+            health = self._node_health_entry((group_id, node_id), url)
+            recovered_after = health.consecutive_failures
+            health.consecutive_failures = 0
+            health.cooldown_seconds = 0.0
+            health.cooldown_until = 0.0
+            health.failing_since = 0.0
+            health.last_error = ""
+            health.last_success_at = time.time()
+            if latency_ms is not None and latency_ms > 0:
+                health.latency_ms = int(latency_ms)
+        if recovered_after >= PROXY_NODE_FAILURE_THRESHOLD:
+            logger.info({
+                "event": "proxy_node_recovered",
+                "proxy_group_id": group_id,
+                "proxy_node_id": node_id,
+                "failed_requests": recovered_after,
+            })
+
+    def _record_node_failure(
+        self,
+        group_id: str,
+        node_id: str,
+        url: str,
+        *,
+        reason: str,
+        immediate: bool = False,
+    ) -> None:
+        now = time.time()
+        with self._lock:
+            health = self._node_health_entry((group_id, node_id), url)
+            if health.consecutive_failures == 0:
+                health.failing_since = now
+            health.consecutive_failures += 1
+            if immediate:
+                health.consecutive_failures = max(health.consecutive_failures, PROXY_NODE_FAILURE_THRESHOLD)
+            health.last_error = reason
+            health.last_failure_at = now
+            if health.cooldown_until > now or health.consecutive_failures < PROXY_NODE_FAILURE_THRESHOLD:
+                return
+            health.cooldown_seconds = (
+                min(PROXY_NODE_MAX_COOLDOWN_SECONDS, health.cooldown_seconds * 2)
+                if health.cooldown_seconds
+                else PROXY_NODE_COOLDOWN_SECONDS
+            )
+            health.cooldown_until = now + health.cooldown_seconds
+            failures = health.consecutive_failures
+            cooldown_seconds = int(health.cooldown_seconds)
+            failing_for = now - health.failing_since
+            delete = (
+                self._node_remover is not None
+                and not health.removing
+                and failing_for >= PROXY_NODE_DELETE_AFTER_SECONDS
+                and self._group_has_working_node_locked(group_id, node_id, since=health.failing_since)
+            )
+            if delete:
+                health.removing = True
+        logger.warning({
+            "event": "proxy_node_cooldown",
+            "proxy_group_id": group_id,
+            "proxy_node_id": node_id,
+            "failed_requests": failures,
+            "cooldown_seconds": cooldown_seconds,
+            "error": reason,
+        })
+        if delete:
+            threading.Thread(
+                target=self._remove_dead_node,
+                args=(group_id, node_id, url, failures, int(failing_for), reason),
+                name="proxy-node-remove",
+                daemon=True,
+            ).start()
+
+    def _group_has_working_node_locked(self, group_id: str, node_id: str, *, since: float) -> bool:
+        return any(
+            key[0] == group_id
+            and key[1] != node_id
+            and other.consecutive_failures == 0
+            and other.last_success_at > since
+            for key, other in self._node_health.items()
+        )
+
+    def _remove_dead_node(
+        self,
+        group_id: str,
+        node_id: str,
+        url: str,
+        failures: int,
+        failing_for_seconds: int,
+        reason: str,
+    ) -> None:
+        remover = self._node_remover
+        removed = False
+        error = ""
+        try:
+            removed = bool(remover and remover(group_id, node_id, url))
+        except Exception as exc:
+            error = _short_proxy_error(str(exc) or exc.__class__.__name__)
+        with self._lock:
+            health = self._node_health.get((group_id, node_id))
+            if removed:
+                if health is not None and health.url == url:
+                    self._node_health.pop((group_id, node_id), None)
+            elif health is not None:
+                health.removing = False
+        if removed:
+            logger.warning({
+                "event": "proxy_node_deleted",
+                "proxy_group_id": group_id,
+                "proxy_node_id": node_id,
+                "failed_requests": failures,
+                "failing_for_seconds": failing_for_seconds,
+                "error": reason,
+            })
+        else:
+            logger.warning({
+                "event": "proxy_node_delete_skipped",
+                "proxy_group_id": group_id,
+                "proxy_node_id": node_id,
+                "error": error or "node changed, missing, or last node of its group",
+            })
 
     def build_headers(
         self,
@@ -757,7 +1073,7 @@ class ProxySettingsStore:
             if not nodes:
                 return ProxyGroupSelection()
             started = time.perf_counter()
-            indexed_nodes = list(enumerate(nodes))
+            all_nodes = list(enumerate(nodes))
             with self._egress_condition:
                 while True:
                     remaining = (
@@ -769,6 +1085,14 @@ class ProxySettingsStore:
                         raise ImageEgressDeadlineError(
                             "image request deadline exceeded while selecting proxy group capacity"
                         )
+                    now = time.time()
+                    # Skip nodes cooling down after repeated failures; when every
+                    # node is failing, keep using all of them rather than none.
+                    indexed_nodes = [
+                        (node_index, node)
+                        for node_index, node in all_nodes
+                        if not self._proxy_node_cooling(normalized, node, node_index, now)
+                    ] or all_nodes
                     available_nodes = [
                         (node_index, node)
                         for node_index, node in indexed_nodes
@@ -797,6 +1121,14 @@ class ProxySettingsStore:
                         timeout=min(1.0, remaining) if remaining is not None else 1.0
                     )
         return ProxyGroupSelection()
+
+    def _proxy_node_cooling(self, group_id: str, node: Mapping[str, object], index: int, now: float) -> bool:
+        health = self._node_health.get((group_id, _proxy_node_id(node, index)))
+        return (
+            health is not None
+            and health.url == normalize_proxy_url(_clean(node.get("url")))
+            and health.cooldown_until > now
+        )
 
     def _proxy_node_has_image_capacity(self, group_id: str, node: Mapping[str, object], index: int) -> bool:
         limit = proxy_node_image_concurrency_limit(node)
@@ -1036,6 +1368,101 @@ def _redact_url_credentials(text: str) -> str:
         str(text or ""),
         flags=re.IGNORECASE,
     )
+
+
+def _profile_node_identity(profile: ProxyRuntimeProfile) -> tuple[str, str, str] | None:
+    group_id = _clean(getattr(profile, "proxy_group_id", ""))
+    node_id = _clean(getattr(profile, "proxy_node_id", ""))
+    url = normalize_proxy_url(_clean(getattr(profile, "proxy_url", "")))
+    if not group_id or not node_id or not url:
+        return None
+    return group_id, node_id, url
+
+
+def _short_proxy_error(text: str) -> str:
+    message = _redact_url_credentials(text)
+    message = message.split(" See https://curl.se/", 1)[0]
+    message = message.replace("Failed to perform, ", "").strip()
+    return message[:200]
+
+
+def _curl_info_seconds(response: object, info: CurlInfo) -> float | None:
+    infos = getattr(response, "infos", None)
+    if not isinstance(infos, Mapping) or info not in infos:
+        return None
+    try:
+        return float(infos.get(info) or 0)
+    except (TypeError, ValueError):
+        return None
+
+
+def _connect_latency_ms(response: object) -> int | None:
+    seconds = _curl_info_seconds(response, CurlInfo.APPCONNECT_TIME)
+    if not seconds or seconds <= 0:
+        return None
+    return max(1, int(round(seconds * 1000)))
+
+
+def proxy_egress_failure_reason(exc: BaseException) -> str:
+    """Return a short reason when a curl error means the proxy node failed, else "".
+
+    Errors after the request went out (read timeouts, dropped streams) belong to
+    the upstream, not the proxy, and return "".
+    """
+    try:
+        code = int(getattr(exc, "code", 0) or 0)
+    except (TypeError, ValueError):
+        return ""
+    if code <= 0:
+        return ""
+    raw_message = str(exc) or exc.__class__.__name__
+    if code in _PROXY_ALWAYS_FAILED_CURL_CODES or (
+        code == CurlECode.RECV_ERROR and "CONNECT" in raw_message
+    ):
+        return _short_proxy_error(raw_message)
+    if code not in _PROXY_CONNECT_PHASE_CURL_CODES:
+        return ""
+    pretransfer = _curl_info_seconds(getattr(exc, "response", None), CurlInfo.PRETRANSFER_TIME)
+    if pretransfer is not None:
+        return _short_proxy_error(raw_message) if pretransfer <= 0 else ""
+    lowered = raw_message.lower()
+    if any(marker in lowered for marker in _PROXY_CONNECT_FAILURE_MARKERS):
+        return _short_proxy_error(raw_message)
+    return ""
+
+
+def proxy_challenge_reason(response: object) -> str:
+    """Return a reason when the response is a Cloudflare challenge (the proxy IP is blocked)."""
+    status = int(getattr(response, "status_code", 0) or 0)
+    if status not in {403, 429, 503}:
+        return ""
+    headers = getattr(response, "headers", None)
+    try:
+        mitigated = _clean(headers.get("cf-mitigated") if headers is not None else "")
+    except Exception:
+        return ""
+    if mitigated.lower() != "challenge":
+        return ""
+    return f"Cloudflare challenge (HTTP {status}), this proxy IP is blocked by chatgpt.com"
+
+
+def proxy_node_failure_reason(exc: BaseException | None) -> str:
+    """Return the proxy node failure recorded on ``exc`` or any exception it wraps."""
+    seen: set[int] = set()
+    current = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        reason = getattr(current, PROXY_NODE_FAILURE_ATTR, "")
+        if isinstance(reason, str) and reason:
+            return reason
+        current = current.__cause__ or current.__context__
+    return ""
+
+
+def _iso_timestamp(seconds: float) -> str | None:
+    if not seconds:
+        return None
+    return datetime.fromtimestamp(seconds, tz=timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def test_proxy(url: str = "", *, timeout: float = 15.0) -> dict:

@@ -34,6 +34,7 @@ from services.proxy_service import (
     MAX_PROXY_NODE_IMAGE_CONCURRENCY_LIMIT,
     normalize_proxy_url,
     proxy_node_image_concurrency_limit,
+    proxy_settings,
 )
 from services.storage.configuration_repository import proxy_configuration_repository
 
@@ -246,12 +247,17 @@ class ProxyManagementService:
         *,
         account_provider: Callable[[], Iterable[dict[str, Any]]] | None = None,
         account_group_provider: Callable[[], Iterable[dict[str, Any]]] | None = None,
+        node_health_provider: Callable[[str, str, str], Mapping[str, Any] | None] | None = None,
     ) -> None:
         self._config = config_store or proxy_configuration_repository
         self._account_provider = account_provider
         self._account_group_provider = account_group_provider
         if config_store is None and account_group_provider is None:
             self._account_group_provider = self._configured_account_groups
+        self._node_health_provider = node_health_provider
+        if config_store is None and node_health_provider is None:
+            self._node_health_provider = proxy_settings.proxy_node_health
+            proxy_settings.bind_node_remover(self.remove_failed_node)
         self._mutation_lock = threading.RLock()
 
     @staticmethod
@@ -491,6 +497,43 @@ class ProxyManagementService:
                 revision=self._revision(updated),
             )
 
+    def remove_failed_node(self, group_id: object, node_id: object, url: object) -> bool:
+        """Delete a node that runtime health found dead.
+
+        Returns False without writing when the node is gone, its URL was edited
+        since it failed, or it is the last node of its group.
+        """
+        stored_id = _group_reference_id(group_id)
+        target_id = _clean_text(node_id)
+        target_url = normalize_proxy_url(_clean_text(url))
+        if not stored_id or not target_id or not target_url:
+            return False
+        with self._mutation_lock:
+            snapshot = self._snapshot()
+            raw_groups = self._raw_dict_list(snapshot, "proxy_groups")
+            next_groups: list[dict[str, Any]] = []
+            removed = False
+            for group in raw_groups:
+                if _clean_text(group.get("id")) != stored_id:
+                    next_groups.append(group)
+                    continue
+                nodes = [dict(node) for node in group.get("nodes") or [] if isinstance(node, dict)]
+                kept = [
+                    node for index, node in enumerate(nodes)
+                    if not (
+                        _stored_node_id(node, index) == target_id
+                        and normalize_proxy_url(_clean_text(node.get("url"))) == target_url
+                    )
+                ]
+                if not kept or len(kept) == len(nodes):
+                    return False
+                next_groups.append({**group, "nodes": kept})
+                removed = True
+            if not removed:
+                return False
+            self._config.update({"proxy_groups": next_groups})
+            return True
+
     def _group_reference_map(self, snapshot: dict[str, Any]) -> dict[str, list[str]]:
         references: dict[str, list[str]] = {}
 
@@ -726,7 +769,7 @@ class ProxyManagementService:
         if strategy not in _PROXY_GROUP_STRATEGIES:
             strategy = "request_random"
         nodes = [
-            self._node(node, index)
+            self._node(node, index, group_id=group_id)
             for index, node in enumerate(item.get("nodes") or [])
             if isinstance(node, dict)
         ]
@@ -745,18 +788,25 @@ class ProxyManagementService:
             references=reference_labels,
         )
 
-    @staticmethod
-    def _node(item: dict[str, Any], index: int) -> ProxyNode:
+    def _node(self, item: dict[str, Any], index: int, *, group_id: str = "") -> ProxyNode:
         node_id = _stored_node_id(item, index)
+        url = _clean_text(item.get("url"))
         return ProxyNode(
             id=node_id,
             name=_clean_text(item.get("name")) or node_id,
-            url=_clean_text(item.get("url")),
+            url=url,
             enabled=item.get("enabled") is not False,
             image_concurrency_limit=proxy_node_image_concurrency_limit(item),
             notes=_clean_text(item.get("notes")),
-            health=_unknown_health(),
+            health=self._node_health(group_id, node_id, url),
         )
+
+    def _node_health(self, group_id: str, node_id: str, url: str) -> ProxyHealth:
+        provider = self._node_health_provider
+        if provider is None or not group_id:
+            return _unknown_health()
+        health = provider(group_id, node_id, url)
+        return ProxyHealth.model_validate(health) if health else _unknown_health()
 
     @staticmethod
     def _storage_nodes(

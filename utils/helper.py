@@ -195,6 +195,46 @@ class UpstreamHTTPError(RuntimeError):
         super().__init__(f"{context} failed: status={status_code}, body={body_str}")
 
 
+ERROR_BODY_READ_LIMIT = 64 * 1024
+
+
+def response_error_body(response: Any) -> Any:
+    """Return an error response body as parsed JSON or text.
+
+    A ``stream=True`` response has empty ``text`` until its stream is read, so
+    the body is read from the stream (up to ERROR_BODY_READ_LIMIT bytes).
+    """
+    try:
+        text = str(getattr(response, "text", "") or "")
+    except Exception:
+        text = ""
+    if not text and getattr(response, "queue", None) is not None:
+        chunks: list[bytes] = []
+        size = 0
+        try:
+            for chunk in response.iter_content():
+                if not chunk:
+                    continue
+                data = chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
+                chunks.append(data)
+                size += len(data)
+                if size >= ERROR_BODY_READ_LIMIT:
+                    break
+        except Exception:
+            pass
+        encoding = str(getattr(response, "encoding", "") or "utf-8")
+        try:
+            text = b"".join(chunks)[:ERROR_BODY_READ_LIMIT].decode(encoding, "replace")
+        except LookupError:
+            text = b"".join(chunks)[:ERROR_BODY_READ_LIMIT].decode("utf-8", "replace")
+    if not text:
+        return ""
+    try:
+        return json.loads(text)
+    except ValueError:
+        return text
+
+
 def ensure_ok(
     response: requests.Response,
     context: str,
@@ -203,11 +243,7 @@ def ensure_ok(
 ) -> None:
     if 200 <= response.status_code < 300:
         return
-    body: Any = response.text
-    try:
-        body = response.json()
-    except Exception:
-        pass
+    body: Any = response_error_body(response)
     retry_after_header = response.headers.get("Retry-After") if hasattr(response, "headers") else None
     retry_after: int | None = None
     if retry_after_header is not None:

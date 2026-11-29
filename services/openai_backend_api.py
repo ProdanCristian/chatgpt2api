@@ -3723,6 +3723,26 @@ class OpenAIBackendAPI:
             timeout=300,
             stream=True,
         )
+        if response.status_code in {400, 422} and "thinking_effort" in payload:
+            # The account or model may not allow this thinking effort; ChatGPT
+            # rejects the whole body, so retry once without it.
+            rejected_effort = payload.pop("thinking_effort")
+            logger.warning({
+                "event": "conversation_thinking_effort_rejected",
+                "status_code": int(response.status_code),
+                "thinking_effort": rejected_effort,
+                "model": model,
+                "error": diagnostic_excerpt(response_error_body(response), 300),
+            })
+            response.close()
+            requirements = self._get_chat_requirements()
+            response = self.session.post(
+                self.base_url + path,
+                headers=self._conversation_headers(path, requirements),
+                json=payload,
+                timeout=300,
+                stream=True,
+            )
         ensure_ok(response, path)
         try:
             yield from iter_sse_payloads(response)

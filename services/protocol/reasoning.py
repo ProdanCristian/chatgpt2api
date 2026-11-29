@@ -4,13 +4,19 @@ from typing import Any
 
 
 def normalize_thinking_effort(value: object) -> str:
+    """Map an OpenAI reasoning effort to ChatGPT Web's ``thinking_effort`` enum.
+
+    ChatGPT Web only accepts ``standard`` / ``extended`` / ``max``; sending
+    OpenAI's ``low`` / ``medium`` / ``high`` makes ``/backend-api/conversation``
+    answer 422 "Invalid conversation body". Empty means "omit the field".
+    """
     normalized = str(value or "").strip().lower()
-    if normalized in {"", "none"}:
-        return ""
-    if normalized in {"low", "medium", "high"}:
-        return normalized
-    if normalized in {"xhigh", "extended"}:
+    if normalized in {"minimal", "low", "standard"}:
+        return "standard"
+    if normalized in {"medium", "extended"}:
         return "extended"
+    if normalized in {"high", "xhigh", "max"}:
+        return "max"
     return ""
 
 

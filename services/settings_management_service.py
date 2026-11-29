@@ -262,7 +262,7 @@ _FIELD_SPECS: dict[str, dict[str, Any]] = {
     "image_settle_enabled": _field_metadata(True),
     "image_settle_secs": _numeric_field_metadata("image_settle_secs"),
     "gif_models": _field_metadata(DEFAULT_GIF_MODELS, options=tuple(sorted(PUBLIC_IMAGE_MODELS))),
-    "auto_remove_invalid_accounts": _field_metadata(True),
+    "auto_remove_invalid_accounts": _field_metadata(False),
     "auto_remove_rate_limited_accounts": _field_metadata(False),
     "log_levels": _field_metadata([], options=("debug", "info", "warning", "error")),
     "global_system_prompt": _field_metadata(""),
@@ -561,7 +561,7 @@ class SettingsManagementService:
                 effective.get("image_settle_secs"),
             ),
             gif_models=gif_models,
-            auto_remove_invalid_accounts=_bool(effective.get("auto_remove_invalid_accounts"), True),
+            auto_remove_invalid_accounts=_bool(effective.get("auto_remove_invalid_accounts"), False),
             auto_remove_rate_limited_accounts=_bool(
                 effective.get("auto_remove_rate_limited_accounts"),
                 False,

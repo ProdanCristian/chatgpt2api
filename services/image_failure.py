@@ -7,6 +7,7 @@ from typing import Any
 
 from curl_cffi.requests import exceptions as curl_exceptions
 
+from services.proxy_service import proxy_node_failure_reason
 from utils.helper import UpstreamHTTPError
 
 
@@ -531,6 +532,21 @@ def _classify_structured_failure_codes(
     return None
 
 
+_CLOUDFLARE_CHALLENGE_MARKERS = (
+    "<title>just a moment",
+    "challenge-platform",
+    "cf_chl_opt",
+    "cf-mitigated",
+)
+
+
+def _is_cloudflare_challenge_body(body: Any) -> bool:
+    if not isinstance(body, (str, bytes)):
+        return False
+    text = (body.decode("utf-8", "ignore") if isinstance(body, bytes) else body)[:20000].lower()
+    return any(marker in text for marker in _CLOUDFLARE_CHALLENGE_MARKERS)
+
+
 def classify_upstream_http_error(exc: UpstreamHTTPError) -> ImageFailure:
     codes = _structured_codes(exc.body)
     context = str(exc.context or "").strip().lower()
@@ -626,10 +642,14 @@ def classify_upstream_http_error(exc: UpstreamHTTPError) -> ImageFailure:
     if structured_failure is not None and structured_failure.status_code == status_code:
         return structured_failure
     if status_code in {403, 423}:
-        return replace(
+        failure = replace(
             image_failure("upstream_unavailable", retry_after=retry_after, raw_detail=exc.body),
             status_code=status_code,
         )
+        if _is_cloudflare_challenge_body(exc.body):
+            # Cloudflare blocked the egress IP before ChatGPT saw the account.
+            failure = replace(failure, verify_account=False)
+        return failure
     if status_code == 429:
         return image_failure("upstream_rate_limited", retry_after=retry_after, raw_detail=exc.body)
     if status_code in {408, 504}:
@@ -666,6 +686,13 @@ def classify_image_exception(exc: BaseException, *, code: str | None = None) -> 
         return remember(image_failure(structured_code, raw_detail=str(exc)))
     if code:
         return remember(image_failure(code, raw_detail=str(exc)))
+    if proxy_node_failure_reason(exc):
+        # The proxy node failed before reaching ChatGPT; the account was never
+        # tried, so the failure must not count against it.
+        return remember(replace(
+            image_failure("upstream_connection_failed", raw_detail=str(exc)),
+            verify_account=False,
+        ))
     if isinstance(exc, (TimeoutError, curl_exceptions.Timeout)):
         return remember(image_failure("upstream_connection_timeout", raw_detail=str(exc)))
     if isinstance(

@@ -251,12 +251,12 @@ class OpenAIBackendAPI:
             deadline_monotonic=deadline_monotonic,
         )
         try:
-            self.session = requests.Session(**proxy_settings.build_session_kwargs_from_profile(
+            self.session = proxy_settings.create_session(
                 self.proxy_profile,
                 impersonate=self.fp["impersonate"],
                 verify=True,
                 curl_infos=list(HTTP_TIMING_INFOS),
-            ))
+            )
         except Exception:
             if bool(getattr(self.proxy_profile, "image_egress_reserved", False)):
                 proxy_settings.release_image_egress(self.proxy_profile)

@@ -32,6 +32,7 @@ from services.protocol.web_search_tool import (
     search_query_from_messages,
     text_with_url_citations,
 )
+from services.text_model_service import reject_web_search
 from utils.helper import build_chat_image_markdown_content, extract_chat_image, extract_chat_prompt, is_image_chat_request, parse_image_count
 from utils.image_tokens import (
     chat_usage_from_image_usage,
@@ -227,6 +228,7 @@ def chat_completion_annotations(annotations: list[dict[str, Any]]) -> list[dict[
 
 
 def web_search_chat_response(messages: list[dict[str, Any]], model: str) -> dict[str, Any]:
+    reject_web_search(model)
     query = search_query_from_messages(messages)
     if not query:
         raise HTTPException(status_code=400, detail={"error": "messages or prompt is required for web search"})
@@ -240,6 +242,7 @@ def web_search_chat_response(messages: list[dict[str, Any]], model: str) -> dict
 
 
 def stream_web_search_chat_completion(messages: list[dict[str, Any]], model: str) -> Iterator[dict[str, Any]]:
+    reject_web_search(model)
     query = search_query_from_messages(messages)
     if not query:
         raise HTTPException(status_code=400, detail={"error": "messages or prompt is required for web search"})

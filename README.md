@@ -154,7 +154,7 @@ Authorization: Bearer <auth-key>
 
 | 接口                                | 方法         | 说明                                                 |
 | :---------------------------------- | :----------- | :--------------------------------------------------- |
-| `/v1/models`                        | `GET`        | 返回与控制台一致的模型目录，默认聊天模型为 `gpt-5.6`、`auto` |
+| `/v1/models`                        | `GET`        | 返回与控制台一致的模型目录，默认聊天模型为 `gpt-5.6`、`auto`、`gpt-6.3-astra` |
 | `/v1/chat/completions`              | `POST`       | 文本、搜索和图片场景的 Chat Completions 入口         |
 | `/v1/responses`                     | `POST`       | 支持文本、搜索和图片工具调用的 Responses 入口        |
 | `/v1/messages`                      | `POST`       | Anthropic Messages 兼容入口                          |
@@ -195,12 +195,15 @@ curl http://localhost:3000/v1/images/generations \
 
 实际可用模型以上游账号和 `/v1/models` 返回值为准。
 
+`gpt-6.3-astra` 只由真正提供该模型的账号回答：没有账号可用，或 ChatGPT 改用其他模型回答时，返回 `503 model_not_available`，不会静默替换模型。管理员可通过 `GET /api/accounts/{account_id}/models` 查看账号实际可用的模型。
+
 ## 关键配置
 
 | 配置                             | 默认值       | 用途                                                                                     |
 | :------------------------------- | :----------- | :--------------------------------------------------------------------------------------- |
 | `CHATGPT2API_AUTH_KEY`           | 必填         | 管理员和默认 API Key，环境变量优先于 `config.json`                                       |
 | `DATABASE_URL`                   | SQLite       | Application Database 连接；未设置时使用 `data/chatgpt2api.db`                            |
+| `CHATGPT2API_ASTRA_SLUG`         | 自动识别     | 手动指定 `gpt-6.3-astra` 对应的 ChatGPT 模型 slug                                        |
 | `CHATGPT2API_BASE_URL`           | 当前服务地址 | 生成对外可访问的图片和文件 URL                                                           |
 | `CHATGPT2API_THREAD_TOKENS`      | `120`        | 后端同步工作线程并发容量，只要求正整数且不设固定最高值；账号、代理和上游仍有各自并发限制 |
 | `account_processing_concurrency` | `30`         | 账号导入、刷新、同步和批量处理容量                                                       |

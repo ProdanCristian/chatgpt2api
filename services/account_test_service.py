@@ -50,6 +50,23 @@ def _quota_label(account: dict[str, object]) -> str:
 class AccountTestService:
     """Execute one upstream capability test against one selected account."""
 
+    @staticmethod
+    def list_models(account_id: str) -> list[dict[str, str]]:
+        account = account_service.get_account_by_id(account_id)
+        if account is None:
+            raise LookupError("account not found")
+        active_token = account_service.ensure_access_token(
+            str(account.get("access_token") or "").strip(),
+            event="account_models",
+            raise_on_error=True,
+        )
+        backend = OpenAIBackendAPI(access_token=active_token)
+        try:
+            models = backend.list_models()["data"]
+        finally:
+            backend.close()
+        return [{"id": item["id"], "title": item["title"]} for item in models]
+
     def execute(
         self,
         payload: dict[str, object],

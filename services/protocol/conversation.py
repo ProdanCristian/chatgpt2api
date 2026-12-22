@@ -46,6 +46,12 @@ from services.image_upscale_service import upscale_image_if_needed
 from services.openai_backend_api import OpenAIBackendAPI
 from services.proxy_service import ImageEgressDeadlineError, proxy_settings
 from services.realtime_monitor_service import realtime_monitor_service
+from services.text_model_service import (
+    TextModelUnavailableError,
+    answered_slug,
+    exact_model,
+    upstream_slug,
+)
 from utils.helper import (
     IMAGE_MODELS,
     UpstreamHTTPError,
@@ -1216,20 +1222,38 @@ def conversation_events(
             frame_duration_ms,
         )
     ) if image_model else prompt
+    exact = "" if image_model else exact_model(model)
+    slug = upstream_slug(backend, exact) if exact else model
     payloads = backend.stream_conversation(
         messages=normalized,
-        model=model,
+        model=slug,
         prompt=final_prompt,
         images=images if image_model else None,
         system_hints=["picture_v2"] if image_model else None,
         thinking_effort=thinking_effort if not image_model else "",
     )
-    yield from iter_conversation_payloads(
+    events = iter_conversation_payloads(
         payloads,
         history_text,
         history_messages,
         classify_terminal_text_as_image_failure=image_model,
     )
+    if not exact:
+        yield from events
+        return
+    answered = ""
+    for event in events:
+        reported = answered_slug(event.get("raw"))
+        if reported and reported != slug:
+            raise TextModelUnavailableError(exact, f"ChatGPT answered with {reported} instead of {slug}")
+        answered = answered or reported
+        yield event
+    logger.info({
+        "event": "text_model_answered",
+        "model": exact,
+        "slug": slug,
+        "answered": answered or "not reported",
+    })
 
 
 def _text_account_email(access_token: str) -> str:
@@ -1286,6 +1310,12 @@ def stream_text_deltas(backend: OpenAIBackendAPI, request: ConversationRequest) 
                     yield delta
             account_service.mark_text_used(token)
             return
+        except TextModelUnavailableError as exc:
+            logger.warning({"event": "text_model_unavailable", "model": request.model, "error": str(exc)})
+            # Plans and usage limits differ per account, so another one may still have it.
+            token = "" if emitted else account_service.get_text_access_token(attempted_tokens)
+            if not token:
+                raise
         except Exception as exc:
             auth_failure = bool(token and _is_account_auth_failure(exc))
             if auth_failure:

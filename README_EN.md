@@ -139,7 +139,7 @@ Authorization: Bearer <auth-key>
 
 | Endpoint | Method | Description |
 | :--- | :--- | :--- |
-| `/v1/models` | `GET` | Returns the shared console model catalog; default chat models are `gpt-5.6` and `auto` |
+| `/v1/models` | `GET` | Returns the shared console model catalog; default chat models are `gpt-5.6`, `auto`, and `gpt-6.3-astra` |
 | `/v1/chat/completions` | `POST` | Chat Completions entry point for text, search, and image scenarios |
 | `/v1/responses` | `POST` | Responses entry point with text, search, and image tools |
 | `/v1/messages` | `POST` | Anthropic Messages-compatible entry point |
@@ -180,12 +180,15 @@ curl http://localhost:3000/v1/images/generations \
 
 Available models depend on the upstream accounts and the current `/v1/models` response.
 
+`gpt-6.3-astra` is answered only by accounts that really offer it. When no account does, or when ChatGPT answers with another model, the API returns `503 model_not_available` instead of silently replacing the model. Admins can list the models an account really has with `GET /api/accounts/{account_id}/models`.
+
 ## Configuration
 
 | Setting | Default | Purpose |
 | :--- | :--- | :--- |
 | `CHATGPT2API_AUTH_KEY` | Required | Administrator and default API key; the environment variable takes precedence over `config.json` |
 | `DATABASE_URL` | SQLite | Application Database connection; defaults to `data/chatgpt2api.db` when unset |
+| `CHATGPT2API_ASTRA_SLUG` | Detected automatically | ChatGPT model slug to use for `gpt-6.3-astra` |
 | `CHATGPT2API_BASE_URL` | Current service URL | Public base URL used for generated image and file links |
 | `CHATGPT2API_THREAD_TOKENS` | `120` | Capacity for synchronous backend worker threads; accepts any positive integer, while accounts, proxies, and upstream services retain their own limits |
 | `account_processing_concurrency` | `30` | Capacity for account imports, refreshes, synchronization, and batch processing |

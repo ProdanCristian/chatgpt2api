@@ -1253,6 +1253,21 @@ def create_router() -> APIRouter:
             raise HTTPException(status_code=404, detail={"error": "account not found"})
         return {"item": _account_detail_for_api(account)}
 
+    @router.get("/api/accounts/{account_id}/models")
+    async def get_account_models(account_id: str, authorization: str | None = Header(default=None)):
+        """List the models ChatGPT really offers to this account."""
+        require_admin(authorization)
+        if _get_account_by_id(account_id) is None:
+            raise HTTPException(status_code=404, detail={"error": "account not found"})
+        try:
+            models = await run_in_threadpool(account_test_service.list_models, account_id)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail={"error": sanitize_diagnostic_text(str(exc)) or "model lookup failed"},
+            ) from exc
+        return {"models": models}
+
     @router.post(
         "/api/accounts/{account_id}/test",
         response_model=AccountTestResult,

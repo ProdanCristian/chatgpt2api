@@ -3913,6 +3913,7 @@ class OpenAIBackendAPI:
             seen.add(slug)
             data.append({
                 "id": slug,
+                "title": str(item.get("title") or "").strip(),
                 "object": "model",
                 "created": int(item.get("created") or 0),
                 "owned_by": str(item.get("owned_by") or "chatgpt"),

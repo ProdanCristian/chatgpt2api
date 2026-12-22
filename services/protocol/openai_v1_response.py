@@ -31,6 +31,7 @@ from services.protocol.web_search_tool import (
     search_query_from_messages,
     text_with_url_citations,
 )
+from services.text_model_service import reject_web_search
 from utils.helper import extract_image_from_message_content, extract_response_prompt, has_response_image_generation_tool
 from utils.image_tokens import (
     count_image_content_tokens,
@@ -339,6 +340,7 @@ def stream_text_response(backend, body: dict[str, Any], messages: list[dict[str,
 def stream_web_search_response(body: dict[str, Any], messages: list[dict[str, Any]] | None = None) -> Iterator[dict[str, Any]]:
     model = str(body.get("model") or "auto").strip() or "auto"
     messages = messages if messages is not None else messages_from_input(body.get("input"), body.get("instructions"))
+    reject_web_search(body.get("model"))
     query = search_query_from_messages(messages) or extract_response_prompt(body.get("input"))
     if not query:
         raise HTTPException(status_code=400, detail={"error": "input text is required for web_search"})

@@ -23,7 +23,12 @@ second implementation of service state transitions.
 
 ### Model catalog and image compatibility
 
-`ModelCatalogService` defaults chat models to `gpt-5.6` and `auto` and retains
+`services/text_model_service.py` owns chat models that must never be replaced
+(`gpt-6.3-astra`): it finds the slug in the account's own upstream model list and
+`conversation_events` checks the model ChatGPT reports for its reply.
+
+`ModelCatalogService` defaults chat models to `gpt-5.6`, `auto`, and
+`gpt-6.3-astra` and retains
 explicit configured overrides. The console and `/v1/models` consume the same
 catalog; listing models does not query upstream or append upstream-only entries.
 

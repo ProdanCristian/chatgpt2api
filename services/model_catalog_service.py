@@ -13,12 +13,14 @@ from contracts.models import (
 )
 from services.account_service import account_service
 from services.config import config
+from services.text_model_service import ASTRA_MODEL
 from utils.helper import CODEX_IMAGE_MODEL, WEB_IMAGE_MODELS
 
 
 FALLBACK_CHAT_MODELS = [
     "gpt-5.6",
     "auto",
+    ASTRA_MODEL,
 ]
 
 FALLBACK_IMAGE_MODELS = list(WEB_IMAGE_MODELS)

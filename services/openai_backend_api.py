@@ -2993,8 +2993,9 @@ class OpenAIBackendAPI:
           a transient 429 the upstream returns within ~200ms of the SSE stream
           closing (the conversation document is not yet committed).
         - Subsequent polls are image_poll_interval_secs apart (default 5s).
-        - Failures marked retryable by the canonical image-failure policy back
-          off exponentially (capped at 16s, +jitter), honoring Retry-After.
+        - Failures marked retryable by the canonical image-failure policy, and
+          a rate limit (429) on the conversation document, back off
+          exponentially (capped at 16s, +jitter), honoring Retry-After.
         - All sleeps stay within timeout_secs; on exhaustion raises ImagePollTimeoutError.
         """
         self._reset_image_result_timing()
@@ -3193,7 +3194,10 @@ class OpenAIBackendAPI:
             except UpstreamHTTPError as exc:
                 failure = classify_image_exception(exc)
                 setattr(exc, "failure", failure)
-                if failure.retryable:
+                # A 429 here only throttles reading the conversation; the image is still being
+                # generated upstream. Giving up would lose it, so back off like the other
+                # transient errors. An exhausted image quota has its own code and stays final.
+                if failure.retryable or failure.code == "upstream_rate_limited":
                     conversation_transport_failure = failure
                     conversation_transport_error = exc
                     if _retry_sleep("upstream_status", exc.status_code, None, exc.retry_after):

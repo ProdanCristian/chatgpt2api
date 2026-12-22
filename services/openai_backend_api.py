@@ -2995,7 +2995,10 @@ class OpenAIBackendAPI:
         - Subsequent polls are image_poll_interval_secs apart (default 5s).
         - Failures marked retryable by the canonical image-failure policy, and
           a rate limit (429) on the conversation document, back off
-          exponentially (capped at 16s, +jitter), honoring Retry-After.
+          exponentially (capped at 16s, +jitter), honoring Retry-After. When
+          Retry-After reaches past the deadline, polling ends at once.
+        - Image ids that were already found are returned when the confirmation
+          read is rate limited or the deadline passes, instead of being dropped.
         - All sleeps stay within timeout_secs; on exhaustion raises ImagePollTimeoutError.
         """
         self._reset_image_result_timing()
@@ -3039,7 +3042,8 @@ class OpenAIBackendAPI:
             base = retry_after if retry_after is not None else min(2 ** min(attempt, 4), 16)
             backoff = base + random.uniform(0, 0.5)
             remaining = _remaining()
-            if remaining <= 0:
+            # Waiting is pointless when the upstream will still refuse at the deadline.
+            if remaining <= 0 or (retry_after is not None and retry_after >= remaining):
                 return False
             sleep_for = min(backoff, remaining)
             log_payload: Dict[str, Any] = {
@@ -3197,6 +3201,11 @@ class OpenAIBackendAPI:
                 # A 429 here only throttles reading the conversation; the image is still being
                 # generated upstream. Giving up would lose it, so back off like the other
                 # transient errors. An exhausted image quota has its own code and stays final.
+                if failure.code == "upstream_rate_limited" and (file_ids or sediment_ids):
+                    # The image is already known; only its confirmation read was throttled.
+                    logger.info({"event": "image_poll_hit_rate_limited", "conversation_id": conversation_id,
+                                 "file_ids": file_ids, "sediment_ids": sediment_ids})
+                    return file_ids, sediment_ids
                 if failure.retryable or failure.code == "upstream_rate_limited":
                     conversation_transport_failure = failure
                     conversation_transport_error = exc
@@ -3306,6 +3315,10 @@ class OpenAIBackendAPI:
             wait = min(interval, max(0.0, _remaining()))
             if wait > 0:
                 self._sleep_for_image_poll(wait)
+        if file_ids or sediment_ids:
+            logger.info({"event": "image_poll_hit_deadline", "conversation_id": conversation_id,
+                         "file_ids": file_ids, "sediment_ids": sediment_ids})
+            return file_ids, sediment_ids
         timeout_failure = image_failure("image_poll_timeout")
         final_failure = merge_message_failure(pending_task_failure, task_probe_failure)
         final_failure = merge_message_failure(final_failure, conversation_transport_failure)
